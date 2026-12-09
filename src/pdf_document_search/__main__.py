@@ -1,4 +1,4 @@
-"""Read-only runtime diagnostics; no document indexing yet."""
+"""Read-only runtime diagnostics while the app integration is in progress."""
 
 import argparse
 import json
@@ -36,7 +36,10 @@ def main() -> None:
         "data_dir": str(config.data_dir),
         "ocr_enabled": config.ocr_enabled,
         "semantic_enabled": config.semantic_enabled,
-        "status": "Диагностика завершена. Индексация пока не реализована.",
+        "status": (
+            "Диагностика завершена. Модуль индексации готов; "
+            "интеграция в приложение продолжается."
+        ),
     }, ensure_ascii=False))
 
 
