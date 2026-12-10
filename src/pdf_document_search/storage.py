@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 @contextmanager
@@ -27,7 +27,7 @@ def connect(database: str | Path) -> Iterator[sqlite3.Connection]:
 
 
 def initialize(database: str | Path) -> None:
-    """Create the initial schema atomically and reject unknown future versions."""
+    """Create or migrate the local schema and reject unknown future versions."""
     with connect(database) as db:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
@@ -35,7 +35,8 @@ def initialize(database: str | Path) -> None:
             raise RuntimeError(message)
         if version == SCHEMA_VERSION:
             return
-        db.executescript(
+        if version == 0:
+            db.executescript(
             """
             BEGIN IMMEDIATE;
             CREATE TABLE collections (
@@ -103,7 +104,16 @@ def initialize(database: str | Path) -> None:
             PRAGMA user_version = 1;
             COMMIT;
             """
-        )
+            )
+            version = 1
+        if version == 1:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "ALTER TABLE index_runs ADD COLUMN files_failed INTEGER NOT NULL DEFAULT 0"
+            )
+            db.execute("ALTER TABLE index_runs ADD COLUMN owner_pid INTEGER")
+            db.execute("PRAGMA user_version = 2")
+            db.commit()
 
 
 def add_collection(database: str | Path, name: str, root: str | Path) -> int:
