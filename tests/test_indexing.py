@@ -1,3 +1,4 @@
+import os
 import shutil
 from pathlib import Path
 
@@ -9,6 +10,41 @@ from pdf_document_search.indexing import (
     index_collection,
 )
 from pdf_document_search.storage import add_collection, connect, initialize
+
+
+def test_process_liveness_probe_does_not_signal_current_process():
+    from pdf_document_search.indexing import _process_is_running
+
+    assert _process_is_running(os.getpid())
+    assert not _process_is_running(2147483647)
+
+
+def test_discovery_reports_inaccessible_directory_without_pruning(monkeypatch, tmp_path):
+    from pdf_document_search.indexing import discover_pdfs
+
+    def inaccessible_walk(root, *, followlinks, onerror):
+        onerror(PermissionError("directory is not readable"))
+        return iter(())
+
+    monkeypatch.setattr("pdf_document_search.indexing.os.walk", inaccessible_walk)
+    with pytest.raises(PermissionError, match="not readable"):
+        discover_pdfs(tmp_path)
+
+
+def test_discovery_skips_symlink_files_and_directories(tmp_path):
+    root = tmp_path / "collection"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    target_pdf = outside / "manual.pdf"
+    target_pdf.write_bytes(b"not opened by discovery")
+    try:
+        (root / "linked.pdf").symlink_to(target_pdf)
+        (root / "linked-folder").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"symlink creation unavailable: {error}")
+
+    assert discover_pdfs(root) == ()
 
 
 def test_recursive_index_refresh_failure_and_removal(tmp_path):
