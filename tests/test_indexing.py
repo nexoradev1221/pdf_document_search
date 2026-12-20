@@ -147,6 +147,12 @@ def test_import_pdfs_copies_many_files_and_skips_duplicate_content(tmp_path):
     assert imported.indexing.indexed == 2
     assert (root / "bearings.pdf").is_file()
     assert (root / "pumps.pdf").is_file()
+    with connect(db) as connection:
+        page_count = connection.execute("SELECT count(*) FROM pages").fetchone()[0]
+    refreshed = index_collection(db, collection)
+    assert refreshed.indexed == 2
+    with connect(db) as connection:
+        assert connection.execute("SELECT count(*) FROM pages").fetchone()[0] == page_count
 
     repeated = import_pdfs(db, collection, [bearing, pump])
     assert repeated.copied == 0
