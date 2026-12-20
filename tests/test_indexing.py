@@ -7,9 +7,12 @@ import pytest
 from pdf_document_search.indexing import (
     IndexAlreadyRunning,
     discover_pdfs,
+    import_pdfs,
     index_collection,
+    index_selected_pdfs,
 )
-from pdf_document_search.storage import add_collection, connect, initialize
+from pdf_document_search.storage import add_collection, connect, initialize, remove_document
+from pdf_document_search.worker import IndexWorker
 
 
 def test_process_liveness_probe_does_not_signal_current_process():
@@ -97,6 +100,151 @@ def test_recursive_index_refresh_failure_and_removal(tmp_path):
     assert removed.removed == 1
     with connect(db) as connection:
         assert connection.execute("SELECT count(*) FROM documents").fetchone()[0] == 1
+
+
+def test_selected_pdf_import_indexes_multiple_unique_files_without_pruning(tmp_path):
+    fixtures = Path(__file__).resolve().parents[1]
+    root = tmp_path / "manuals"
+    root.mkdir()
+    first = root / "bearings.pdf"
+    second = root / "pumps.pdf"
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/bearings.pdf", first)
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/pumps.pdf", second)
+    db = tmp_path / "index.sqlite"
+    initialize(db)
+    collection = add_collection(db, "demo", root)
+
+    result = index_selected_pdfs(db, collection, [first, second, first])
+    assert (result.seen, result.indexed, result.failed, result.removed) == (2, 2, 0, 0)
+    with connect(db) as connection:
+        assert connection.execute("SELECT count(*) FROM documents").fetchone()[0] == 2
+
+    outside = tmp_path / "outside.pdf"
+    shutil.copyfile(first, outside)
+    with pytest.raises(ValueError, match="outside the collection"):
+        index_selected_pdfs(db, collection, [outside])
+
+
+def test_import_pdfs_copies_many_files_and_skips_duplicate_content(tmp_path):
+    fixtures = Path(__file__).resolve().parents[1]
+    source_dir = tmp_path / "selected"
+    root = tmp_path / "collection"
+    source_dir.mkdir()
+    root.mkdir()
+    bearing = source_dir / "bearings.pdf"
+    pump = source_dir / "pumps.pdf"
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/bearings.pdf", bearing)
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/pumps.pdf", pump)
+    db = tmp_path / "index.sqlite"
+    initialize(db)
+    collection = add_collection(db, "demo", root)
+
+    imported = import_pdfs(db, collection, [bearing, pump, bearing])
+    assert imported.selected == 3
+    assert imported.copied == 2
+    assert imported.duplicates == 1
+    assert imported.indexing is not None
+    assert imported.indexing.indexed == 2
+    assert (root / "bearings.pdf").is_file()
+    assert (root / "pumps.pdf").is_file()
+
+    repeated = import_pdfs(db, collection, [bearing, pump])
+    assert repeated.copied == 0
+    assert repeated.duplicates == 2
+    assert repeated.indexing is None
+
+
+def test_import_pdfs_avoids_filename_collisions(tmp_path):
+    fixtures = Path(__file__).resolve().parents[1]
+    source_a = tmp_path / "a"
+    source_b = tmp_path / "b"
+    root = tmp_path / "collection"
+    source_a.mkdir()
+    source_b.mkdir()
+    root.mkdir()
+    first = source_a / "manual.pdf"
+    second = source_b / "manual.pdf"
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/bearings.pdf", first)
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/pumps.pdf", second)
+    db = tmp_path / "index.sqlite"
+    initialize(db)
+    collection = add_collection(db, "demo", root)
+
+    result = import_pdfs(db, collection, [first, second])
+    assert result.copied == 2
+    assert result.indexing is not None
+    assert result.indexing.indexed == 2
+    assert (root / "manual.pdf").is_file()
+    assert (root / "manual (2).pdf").is_file()
+
+
+def test_exclusion_survives_refresh_until_explicit_reimport(tmp_path):
+    fixtures = Path(__file__).resolve().parents[1]
+    root = tmp_path / "manuals"
+    root.mkdir()
+    bearing = root / "bearings.pdf"
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/bearings.pdf", bearing)
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/pumps.pdf", root / "pumps.pdf")
+    db = tmp_path / "index.sqlite"
+    initialize(db)
+    collection = add_collection(db, "demo", root)
+    index_collection(db, collection)
+    with connect(db) as connection:
+        doc_id = connection.execute(
+            "SELECT id FROM documents WHERE filename='bearings.pdf'"
+        ).fetchone()["id"]
+
+    assert remove_document(db, doc_id)
+    refresh = index_collection(db, collection)
+    assert refresh.indexed == 1
+    assert refresh.skipped == 1
+    with connect(db) as connection:
+        excluded = connection.execute(
+            "SELECT status FROM documents WHERE id=?", (doc_id,)
+        ).fetchone()
+        assert excluded["status"] == "excluded"
+        assert connection.execute(
+            "SELECT count(*) FROM pages WHERE document_id=?", (doc_id,)
+        ).fetchone()[0] == 0
+
+    imported = import_pdfs(db, collection, [bearing])
+    assert imported.copied == 0
+    assert imported.indexing is not None
+    assert imported.indexing.indexed == 1
+    assert imported.indexing.skipped == 0
+    with connect(db) as connection:
+        assert connection.execute(
+            "SELECT status FROM documents WHERE id=?", (doc_id,)
+        ).fetchone()["status"] == "indexed"
+        assert connection.execute(
+            "SELECT count(*) FROM pages WHERE document_id=? AND text LIKE '%HES-001-BX%'",
+            (doc_id,),
+        ).fetchone()[0] == 1
+
+
+def test_index_worker_runs_in_background_and_publishes_progress(tmp_path):
+    fixtures = Path(__file__).resolve().parents[1]
+    root = tmp_path / "manuals"
+    root.mkdir()
+    shutil.copyfile(fixtures / "sample_data/corpus/manuals/bearings.pdf", root / "one.pdf")
+    db = tmp_path / "index.sqlite"
+    initialize(db)
+    collection = add_collection(db, "demo", root)
+    progress_events = []
+    worker = IndexWorker(db, collection, on_progress=progress_events.append)
+
+    assert worker.state == "pending"
+    worker.start()
+    result = worker.join(timeout=10)
+
+    assert result is not None
+    assert result.indexed == 1
+    assert worker.state == "complete"
+    assert worker.progress is not None
+    assert worker.progress.state == "complete"
+    assert progress_events[-1].state == "complete"
+    with pytest.raises(RuntimeError, match="only be started once"):
+        worker.start()
 
 
 def test_index_persists_progress_and_rejects_overlapping_writer(tmp_path):

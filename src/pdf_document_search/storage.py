@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 @contextmanager
@@ -114,6 +114,12 @@ def initialize(database: str | Path) -> None:
             db.execute("ALTER TABLE index_runs ADD COLUMN owner_pid INTEGER")
             db.execute("PRAGMA user_version = 2")
             db.commit()
+            version = 2
+        if version == 2:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE index_runs ADD COLUMN files_skipped INTEGER NOT NULL DEFAULT 0")
+            db.execute("PRAGMA user_version = 3")
+            db.commit()
 
 
 def add_collection(database: str | Path, name: str, root: str | Path) -> int:
@@ -129,8 +135,23 @@ def add_collection(database: str | Path, name: str, root: str | Path) -> int:
 
 
 def remove_document(database: str | Path, document_id: int) -> bool:
-    """Remove a document and its indexed pages; the caller must authorize the action."""
+    """Exclude a document from refreshes and remove its searchable page content."""
     with connect(database) as db:
-        cursor = db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+        cursor = db.execute(
+            "UPDATE documents SET status='excluded',error='' WHERE id=? AND status!='excluded'",
+            (document_id,),
+        )
+        if cursor.rowcount == 1:
+            db.execute("DELETE FROM pages WHERE document_id = ?", (document_id,))
+        return cursor.rowcount == 1
+
+
+def reimport_document(database: str | Path, document_id: int) -> bool:
+    """Explicitly clear an exclusion so the next refresh can index the source again."""
+    with connect(database) as db:
+        cursor = db.execute(
+            "UPDATE documents SET status='pending',error='' WHERE id=? AND status='excluded'",
+            (document_id,),
+        )
         return cursor.rowcount == 1
 
