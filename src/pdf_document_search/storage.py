@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 
 @contextmanager
@@ -27,7 +27,7 @@ def connect(database: str | Path) -> Iterator[sqlite3.Connection]:
 
 
 def initialize(database: str | Path) -> None:
-    """Create the initial schema atomically and reject unknown future versions."""
+    """Create or migrate the local schema and reject unknown future versions."""
     with connect(database) as db:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
@@ -35,7 +35,8 @@ def initialize(database: str | Path) -> None:
             raise RuntimeError(message)
         if version == SCHEMA_VERSION:
             return
-        db.executescript(
+        if version == 0:
+            db.executescript(
             """
             BEGIN IMMEDIATE;
             CREATE TABLE collections (
@@ -103,7 +104,22 @@ def initialize(database: str | Path) -> None:
             PRAGMA user_version = 1;
             COMMIT;
             """
-        )
+            )
+            version = 1
+        if version == 1:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "ALTER TABLE index_runs ADD COLUMN files_failed INTEGER NOT NULL DEFAULT 0"
+            )
+            db.execute("ALTER TABLE index_runs ADD COLUMN owner_pid INTEGER")
+            db.execute("PRAGMA user_version = 2")
+            db.commit()
+            version = 2
+        if version == 2:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE index_runs ADD COLUMN files_skipped INTEGER NOT NULL DEFAULT 0")
+            db.execute("PRAGMA user_version = 3")
+            db.commit()
 
 
 def add_collection(database: str | Path, name: str, root: str | Path) -> int:
@@ -119,8 +135,23 @@ def add_collection(database: str | Path, name: str, root: str | Path) -> int:
 
 
 def remove_document(database: str | Path, document_id: int) -> bool:
-    """Remove a document and its indexed pages; the caller must authorize the action."""
+    """Exclude a document from refreshes and remove its searchable page content."""
     with connect(database) as db:
-        cursor = db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+        cursor = db.execute(
+            "UPDATE documents SET status='excluded',error='' WHERE id=? AND status!='excluded'",
+            (document_id,),
+        )
+        if cursor.rowcount == 1:
+            db.execute("DELETE FROM pages WHERE document_id = ?", (document_id,))
+        return cursor.rowcount == 1
+
+
+def reimport_document(database: str | Path, document_id: int) -> bool:
+    """Explicitly clear an exclusion so the next refresh can index the source again."""
+    with connect(database) as db:
+        cursor = db.execute(
+            "UPDATE documents SET status='pending',error='' WHERE id=? AND status='excluded'",
+            (document_id,),
+        )
         return cursor.rowcount == 1
 
